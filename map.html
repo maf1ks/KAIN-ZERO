@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>KAIN MAPS</title>
+<link href="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<style>
+html,body{margin:0;height:100%;background:#000;color:#eaf8ff;font-family:system-ui,sans-serif}
+body{display:flex;flex-direction:column}
+.bar{display:flex;gap:6px;padding:6px;flex-wrap:wrap}
+input,button,select{font:inherit;background:#04102a;color:#eaf8ff;border:1px solid #1478ff;border-radius:12px;padding:9px 12px}
+input{flex:1;min-width:0}
+#map{flex:1;min-height:0}
+#list{max-height:30vh;overflow:auto}
+#list div{padding:10px;border-bottom:1px solid #123}
+#status{padding:4px 10px;font-size:.85rem;color:#7fe3ff}
+</style>
+</head>
+<body>
+<form class="bar" id="f"><input id="q" placeholder="Город или улица"><button>Найти</button></form>
+<div id="list"></div>
+<div class="bar">
+  <button id="me">Где я</button>
+  <select id="mode" aria-label="Способ"><option value="car">На машине</option><option value="foot">Пешком</option></select>
+  <button id="go">Маршрут</button>
+  <button id="say">Голос: вкл</button>
+</div>
+<div id="status">Нажмите на карту или найдите место, чтобы выбрать цель.</div>
+<div id="map"></div>
+<script>
+const $=id=>document.getElementById(id), status=t=>$('status').textContent=t;
+const map=new maplibregl.Map({container:'map',style:'https://tiles.openfreemap.org/styles/liberty',center:[39.89,57.63],zoom:9});
+map.addControl(new maplibregl.NavigationControl());
+let me=null,target=null,marker=null,dot=null,steps=[],next=0,voice=true,last=0;
+function say(t){
+  if(!voice||!window.speechSynthesis)return;
+  speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(t);u.lang='ru-RU';speechSynthesis.speak(u);
+}
+$('say').onclick=()=>{voice=!voice;$('say').textContent='Голос: '+(voice?'вкл':'выкл');if(voice)say('Голос включён');else window.speechSynthesis?.cancel()};
+function choose(lng,lat){
+  target=[lng,lat];marker?.remove();marker=new maplibregl.Marker().setLngLat(target).addTo(map);
+  status('Цель выбрана. Нажмите «Маршрут».');
+}
+map.on('click',e=>choose(e.lngLat.lng,e.lngLat.lat));
+const dist=(a,b)=>new maplibregl.LngLat(...a).distanceTo(new maplibregl.LngLat(...b));
+function watch(){
+  if(!navigator.geolocation){status('Геолокация недоступна.');return}
+  if(dot){map.flyTo({center:me,zoom:15});return}
+  dot=new maplibregl.Marker({color:'#1fe06a'});
+  status('Определяю местоположение…');
+  navigator.geolocation.watchPosition(p=>{
+    const first=!me;me=[p.coords.longitude,p.coords.latitude];dot.setLngLat(me).addTo(map);
+    if(first){map.flyTo({center:me,zoom:15});status('Местоположение найдено.')}
+    const s=steps[next];
+    if(s&&dist(me,s.at)<60){status(s.text);say(s.text);next++}
+  },()=>status('Нет доступа к местоположению. Разрешите его в настройках браузера.'),{enableHighAccuracy:true});
+}
+$('me').onclick=watch;
+const DIR={left:'налево',right:'направо','slight left':'левее','slight right':'правее','sharp left':'резко налево','sharp right':'резко направо',uturn:'в обратную сторону',straight:'прямо'};
+function phrase(s){
+  const t=s.maneuver.type,road=s.name?', '+s.name:'';
+  if(t==='arrive')return 'Вы прибыли';
+  if(t==='depart')return 'Начинайте движение'+road;
+  if(t.includes('roundabout')||t==='rotary')return 'Круговое движение'+road;
+  return (s.maneuver.modifier==='straight'?'Двигайтесь прямо':'Поверните '+(DIR[s.maneuver.modifier]||'по дороге'))+road;
+}
+function draw(geometry){
+  const data={type:'Feature',properties:{},geometry};
+  if(map.getSource('route'))map.getSource('route').setData(data);
+  else{map.addSource('route',{type:'geojson',data});map.addLayer({id:'route',type:'line',source:'route',paint:{'line-color':'#1466ff','line-width':6}})}
+}
+$('go').onclick=async()=>{
+  if(!me){watch();status('Дождитесь своей точки и нажмите «Маршрут» ещё раз.');return}
+  if(!target){status('Сначала выберите цель на карте.');return}
+  if(Date.now()-last<1100)return;last=Date.now();
+  status('Строю маршрут…');
+  try{
+    const r=await(await fetch(`https://routing.openstreetmap.de/routed-${$('mode').value}/route/v1/driving/${me};${target}?overview=full&geometries=geojson&steps=true`)).json();
+    const x=r.routes[0];draw(x.geometry);
+    steps=x.legs[0].steps.map(s=>({at:s.maneuver.location,text:phrase(s)}));next=1;
+    const info=`${(x.distance/1000).toFixed(1)} км, около ${Math.round(x.duration/60)} мин`;
+    status(info+'. Следите за знаками и не проходите по закрытой территории.');
+    say('Маршрут построен. '+info);
+  }catch(e){status('Маршрут не построен. Проверьте интернет.')}
+};
+$('f').onsubmit=async e=>{
+  e.preventDefault();
+  const q=$('q').value.trim();
+  if(!q||Date.now()-last<1100)return;last=Date.now();
+  status('Ищу…');$('list').textContent='';
+  try{
+    const a=await(await fetch('https://nominatim.openstreetmap.org/search?format=jsonv2&limit=5&accept-language=ru&q='+encodeURIComponent(q))).json();
+    status(a.length?'Выберите результат.':'Ничего не найдено.');
+    a.forEach(f=>{
+      const d=document.createElement('div');d.textContent=f.display_name;
+      d.onclick=()=>{$('list').textContent='';choose(+f.lon,+f.lat);map.flyTo({center:target,zoom:15})};
+      $('list').append(d);
+    });
+  }catch(err){status('Поиск недоступен. Проверьте интернет.')}
+};
+new ResizeObserver(()=>map.resize()).observe($('map'));
+</script>
+</body>
+</html>
